@@ -29,12 +29,13 @@ import schedule
 from flask import Flask
 
 import config
+import market_calendar
 from data_sources import (
     AlpacaClient, FinnhubClient, FMPClient, get_sec_dilution_flags, get_bars_yfinance,
     get_last_regular_session_price,
     get_google_news_rss, get_minute_bars_batch,
 )
-from halts import get_recently_resumed
+from halts import get_current_halts, get_recently_resumed
 from indicators import compute_daily_signals
 from scoring import score_symbol
 from universe import get_universe, get_volume_snapshot, rank_by_dollar_volume
@@ -200,10 +201,20 @@ _NY_TZ = ZoneInfo("America/New_York")
 
 
 def _is_market_hours() -> bool:
-    """Редовна сесия (9:30-16:00 ET) + pre-market (4:00-9:30 ET), по избор на
-    потребителя. Смятаме директно в America/New_York чрез zoneinfo, вместо
-    твърд UTC офсет - това автоматично оправя и DST нюанса от старата версия
-    (лятно/зимно часово време в САЩ вече не разминава прозореца).
+    """Редовна сесия (9:30-16:00 ET, или по-рано на известните "ранни
+    затваряния" - виж market_calendar.py) + pre-market (4:00-9:30 ET), по
+    избор на потребителя. Смятаме директно в America/New_York чрез
+    zoneinfo, вместо твърд UTC офсет - това автоматично оправя и DST нюанса
+    от старата версия (лятно/зимно часово време в САЩ вече не разминава
+    прозореца).
+
+    ПОПРАВКА (02.12, по реален инцидент - виж market_calendar.py за пълния
+    контекст): преди тук НЕ се проверяваше изобщо дали днес е официален
+    празник или ден с ранно затваряне - само ден от седмицата + час. На
+    Thanksgiving (пазарът затворен ЦЯЛ ден) ботът продължаваше да сканира
+    нормално без никакво реално движение зад данните; на следващия ден
+    (ранно затваряне в 13:00 ET) ботът продължаваше да очаква данни чак до
+    16:00 ET. Сега проверяваме market_calendar.py преди всичко останало.
 
     ВНИМАНИЕ: Alpaca безплатният IEX feed покрива само ~2.5% от обема на
     пазара (по документацията им) - през pre-market вероятно ще вижда МНОГО
@@ -218,9 +229,11 @@ def _is_market_hours() -> bool:
     now_et = datetime.now(_NY_TZ)
     if now_et.weekday() >= 5:
         return False
+    if market_calendar.is_full_closure(now_et):
+        return False
     minutes = now_et.hour * 60 + now_et.minute
     pre_market_start = config.PREMARKET_START_HOUR * 60 + config.PREMARKET_START_MINUTE
-    regular_close = 16 * 60
+    regular_close = market_calendar.get_regular_close_minutes(now_et)
     return pre_market_start <= minutes <= regular_close
 
 
@@ -248,7 +261,30 @@ def _price_is_sane(symbol: str, daily_price) -> bool:
     данни) - не наказваме алърта заради собствен проблем, не заради лоша
     цена. Връща False САМО когато имаме валидна 1-мин регулярно-сесийна
     цена, която реално се разминава с дневната над прага - точно сценарият
-    на CLWT инцидента."""
+    на CLWT инцидента.
+
+    ПОПРАВКА (02.12, по реален инцидент - EZGO алърт показа ~$1, докато
+    реалната цена вече беше $4.19 след gap нагоре +237.9%): ако тикерът е
+    В МОМЕНТА спрян (halt), И двата източника на цена тук (дневния бар от
+    get_bars_yfinance И 1-мин проверката от get_last_regular_session_price)
+    могат да показват ЕДНАКВО остарялата цена ОТПРЕДИ спирането - т.е.
+    "разминаването" между тях излиза 0%, проверката минава, но и двете
+    цени са грешни/остарели. Затова тук първо проверяваме директно дали
+    тикерът е в текущия NYSE halt списък (виж halts.py) - ако е, ВИНАГИ
+    пропускаме алърта този цикъл, независимо от deviation_pct, докато не се
+    възобнови и данните реално се обновят."""
+    try:
+        current_halts = get_current_halts()
+        if current_halts and symbol.upper() in current_halts:
+            log.warning(
+                "%s: тикерът е В МОМЕНТА спрян (halt) - цената от всеки източник може да е остаряла "
+                "отпреди спирането, пропускам алърта този цикъл, докато не се възобнови.",
+                symbol,
+            )
+            return False
+    except Exception as e:  # noqa: BLE001
+        log.warning("%s: проверката за текущ halt се провали (%s) - продължавам с обичайната sanity-check.", symbol, e)
+
     if not config.PRICE_SANITY_CHECK_ENABLED or not daily_price:
         return True
     check_price = get_last_regular_session_price(symbol)
