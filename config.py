@@ -232,6 +232,15 @@ PRICE_SANITY_CHECK_MAX_DEVIATION_PCT = float(os.getenv("PRICE_SANITY_CHECK_MAX_D
 UPSTASH_REDIS_REST_URL = os.getenv("UPSTASH_REDIS_REST_URL", "")
 UPSTASH_REDIS_REST_TOKEN = os.getenv("UPSTASH_REDIS_REST_TOKEN", "")
 
+# --- Атомна защита срещу дублиран "ВИСОК ПОТЕНЦИАЛ" email (05.11, по реално
+# оплакване "по 2 имейла от една и съща стратегия по едно и също време за
+# един и същи тикер" - виж watchlist.py::try_claim_alert_slot за пълния
+# технически контекст). 1800с = 30 мин - много повече от нужния прозорец за
+# самата race condition (секунди), но достатъчно кратко да не пречи на
+# легитимен нов алърт, ако тикерът реално излезе и влезе пак в watchlist-а
+# по-късно същия ден. ---
+ALERT_DEDUP_LOCK_SECONDS = int(os.getenv("ALERT_DEDUP_LOCK_SECONDS", "1800"))
+
 # --- Файлове ---
 DATA_DIR = os.path.join(os.path.dirname(__file__), "data")
 WATCHLIST_FILE = os.path.join(DATA_DIR, "watchlist.json")
