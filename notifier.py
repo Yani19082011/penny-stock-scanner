@@ -96,6 +96,13 @@ def format_alert(kind: str, result: ScoreResult) -> str:
     _price_str = f"{_price:.4f}" if isinstance(_price, (int, float)) else "N/A"
     lines = [
         f"[{kind}] {result.symbol} — score {result.score}/100",
+        # (03.11, по изрична молба "искам да пише ... чрез коя стратегия или
+        # ако е хванато и от двете по едно и също време да пише и от двете"):
+        # отделен ред, точно кой/кои сигнал(и) предизвика(ха) алърта -
+        # "Donchian", "Pullback + VWAP reclaim", или и двете наведнъж (виж
+        # scoring.py::score_symbol за как се строи strategy_label). Празно
+        # за watchlist-ниво резултати - там редът просто се пропуска.
+        f"Стратегия: {result.strategy_label}" if getattr(result, "strategy_label", "") else "",
         f"Цена: ${_price_str}",
         f"Потенциал: ~{target_pct}% return "
         f"(позиция {config.POSITION_SIZE_EUR}€ -> цел {config.TARGET_PROFIT_EUR}€)",

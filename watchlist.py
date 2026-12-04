@@ -12,6 +12,8 @@
 import json
 import logging
 import os
+import threading
+import time
 from datetime import datetime, timezone
 
 import requests
@@ -23,6 +25,13 @@ log = logging.getLogger("watchlist")
 
 # Ключ в Upstash Redis, под който пазим целия watchlist като един JSON blob.
 _UPSTASH_KEY = "pennystockscanner:watchlist"
+
+# (05.11, виж try_claim_alert_slot по-долу) Fallback само ако Upstash не е
+# конфигуриран - пази "кой тикер вече пратихме алърт за" В РАМКИТЕ на този
+# процес. Нулира се при restart, но тогава Upstash fallback-ът на локалния
+# файл за watchlist-а е активен и изобщо.
+_local_alert_claims: dict = {}
+_local_alert_lock = threading.Lock()
 
 
 def _upstash_configured() -> bool:
@@ -89,6 +98,79 @@ def save_watchlist(watchlist: dict):
     _ensure_data_dir()
     with open(config.WATCHLIST_FILE, "w", encoding="utf-8") as f:
         json.dump(watchlist, f, indent=2, ensure_ascii=False)
+
+
+def try_claim_alert_slot(symbol: str, ttl_seconds: int) -> bool:
+    """Атомна защита (05.11, по реално оплакване на потребителя: "по 2
+    имейла от една и съща стратегия по едно и също време за един и същи
+    тикер"). Прочетено внимателно целия main.py/notifier.py/watchlist.py -
+    единствения начин това да се случи при коректно еднонишково изпълнение
+    е: (а) Render service-ът реално има повече от 1 инстанция (Render
+    dashboard -> Settings -> Scaling за ТОЗИ бот - проверка препоръчана на
+    потребителя), две напълно отделни Python процеса, всеки със собствена
+    фонова нишка, ИЛИ (б) Upstash SET се провали тихо точно след успешен
+    email (виж save_watchlist по-горе - лог "промените НЕ са запазени"),
+    следващият цикъл преизчислява от старото (все още "не алъртнат")
+    състояние и праща пак.
+
+    И в двата случая проблемът е, че "прочети watchlist -> провери
+    alerted_high_potential -> прати email -> запиши watchlist" НЕ е атомна
+    операция - между прочитането и записването друг процес/цикъл може да
+    направи същото. SET key value NX ("само ако липсва") на Upstash обаче
+    Е атомна операция НА СЪРВЪРА - затова е отделен, самостоятелен "заявка
+    за право да алъртна точно този тикер точно сега" ключ, независим от
+    целия watchlist blob. Ако резултатът е None - друг процес/цикъл вече е
+    "заявил" (и съответно пратил) алърт за този тикер в последните
+    ttl_seconds секунди - връщаме False и _maybe_alert_high_potential
+    пропуска email-а.
+
+    Fail-open при Upstash грешка тук (връщаме True) - по-добре рядък
+    дублиран email, отколкото изпуснат истински нов сигнал заради временен
+    проблем с Upstash. Ако Upstash не е конфигуриран изобщо, пазим локален
+    process-only lock - помага само срещу дублиране В РАМКИТЕ на същия
+    процес (две отделни Render инстанции без Upstash нямат начин да се
+    "видят" една друга - затова Upstash силно се препоръчва, а потребителят
+    вече го има зададен)."""
+    if _upstash_configured():
+        try:
+            key = f"{_UPSTASH_KEY}:alert_claim:{symbol}"
+            result = _upstash_cmd("SET", key, "1", "NX", "EX", str(ttl_seconds))
+            return result == "OK"
+        except Exception as e:
+            log.error(
+                "Upstash SET NX (alert claim) се провали за %s (%s) - пускам алърта (fail-open).",
+                symbol, e,
+            )
+            return True
+    with _local_alert_lock:
+        now = time.time()
+        last = _local_alert_claims.get(symbol)
+        if last is not None and (now - last) < ttl_seconds:
+            return False
+        _local_alert_claims[symbol] = now
+        return True
+
+
+def release_alert_slot(symbol: str):
+    """Освобождава claim-а от try_claim_alert_slot ПРЕДИ изтичането на
+    ttl_seconds (05.11) - вика се САМО когато send_alert() върне False
+    заради anti-spam темпото (MIN_EMAIL_INTERVAL_SECONDS/MAX_EMAILS_PER_DAY,
+    виж notifier.py) - т.е. email-ът РЕАЛНО не е пратен. Без това, claim-ът
+    би блокирал следващия легитимен опит за този тикер до 30 мин (config.
+    ALERT_DEDUP_LOCK_SECONDS), дори email-ът никога да не е излетял - same
+    клас бъг като стария alerted_high_potential проблем от 18.09 (виж
+    _maybe_alert_high_potential), просто на ново място. Best-effort - грешка
+    тук само се логва, не спира нищо (claim-ът просто ще изтече сам след
+    ttl_seconds, както обикновено)."""
+    if _upstash_configured():
+        try:
+            key = f"{_UPSTASH_KEY}:alert_claim:{symbol}"
+            _upstash_cmd("DEL", key)
+        except Exception as e:
+            log.error("Upstash DEL (release alert claim) се провали за %s (%s) - ще изтече сам след ttl.", symbol, e)
+        return
+    with _local_alert_lock:
+        _local_alert_claims.pop(symbol, None)
 
 
 def update_watchlist(current: dict, all_scores: list[ScoreResult]) -> tuple[dict, list, list]:
