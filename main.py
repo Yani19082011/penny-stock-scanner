@@ -33,13 +33,13 @@ import market_calendar
 from data_sources import (
     AlpacaClient, FinnhubClient, FMPClient, get_sec_dilution_flags, get_bars_yfinance,
     get_last_regular_session_price,
-    get_google_news_rss, get_minute_bars_batch,
+    get_google_news_rss, get_yahoo_finance_news_rss, get_minute_bars_batch,
 )
-from halts import get_current_halts, get_recently_resumed
+from halts import get_recently_resumed, get_current_halts
 from indicators import compute_daily_signals
 from scoring import score_symbol
 from universe import get_universe, get_volume_snapshot, rank_by_dollar_volume
-from watchlist import load_watchlist, save_watchlist, update_watchlist
+from watchlist import load_watchlist, save_watchlist, update_watchlist, try_claim_alert_slot, release_alert_slot
 from notifier import send_alert, send_price_spike_alert, send_telegram_message
 
 logging.basicConfig(
@@ -71,7 +71,7 @@ REQUIRED_CONFIG_ATTRS = [
     # тази проверка ПРЕДИ инстанцирането им. ---
     "ALPACA_API_KEY", "ALPACA_SECRET_KEY", "ALPACA_BASE_URL", "ALPACA_DATA_URL",
     "FINNHUB_API_KEY", "FMP_API_KEY", "DATA_DIR", "WATCHLIST_FILE",
-    "UPSTASH_REDIS_REST_URL", "UPSTASH_REDIS_REST_TOKEN",
+    "UPSTASH_REDIS_REST_URL", "UPSTASH_REDIS_REST_TOKEN", "ALERT_DEDUP_LOCK_SECONDS",
     "ALERT_ACTIVE_START_HOUR", "ALERT_ACTIVE_START_MINUTE",
     "ALERT_ACTIVE_END_HOUR", "ALERT_ACTIVE_END_MINUTE",
     # --- добавени 01.10 - "ЦЕНОВИ СКОК" v2 (замества старото "ОБЕМЕН СКОК"),
@@ -188,8 +188,18 @@ def _has_news_catalyst(symbol: str, resumed_symbols: set) -> bool:
     # research/honest tradeoff контекст) МЕЖДУ Finnhub и FMP - безплатен,
     # без ключ - за да не разчитаме само на Alpaca+Finnhub, докато FMP
     # реално не работи с този ключ.
+    #
+    # (04.12, нов инцидент в живи Render логове - "Alpaca news fail...401
+    # Unauthorized" за ВСЕКИ тикер): потвърдено от потребителя през
+    # собствения му Alpaca dashboard (Plans & Features -> Market Data ->
+    # Subscription Status: Basic) - Alpaca News API вече изисква платния
+    # план "Algo Trader Plus", безплатният план вече не го покрива. Затова
+    # alpaca.get_news() е МАХНАТ от веригата (винаги би връщал 401, чист
+    # шум в логовете) и заменен с get_yahoo_finance_news_rss() - безплатен,
+    # без ключ, ПО ТИКЕР (виж data_sources.py за пълния контекст) - сложен
+    # първи, защото е най-точен за penny stocks.
     news = (
-        alpaca.get_news(symbol, limit=5)
+        get_yahoo_finance_news_rss(symbol, limit=5)
         or finnhub.company_news(symbol, days_back=2)
         or get_google_news_rss(symbol, limit=5)
         or fmp.stock_news(symbol, limit=5)
@@ -201,20 +211,18 @@ _NY_TZ = ZoneInfo("America/New_York")
 
 
 def _is_market_hours() -> bool:
-    """Редовна сесия (9:30-16:00 ET, или по-рано на известните "ранни
-    затваряния" - виж market_calendar.py) + pre-market (4:00-9:30 ET), по
-    избор на потребителя. Смятаме директно в America/New_York чрез
-    zoneinfo, вместо твърд UTC офсет - това автоматично оправя и DST нюанса
-    от старата версия (лятно/зимно часово време в САЩ вече не разминава
-    прозореца).
+    """Редовна сесия (9:30-16:00 ET, или по-рано на ден с ранно затваряне) +
+    pre-market (4:00-9:30 ET), по избор на потребителя. Смятаме директно в
+    America/New_York чрез zoneinfo, вместо твърд UTC офсет - това
+    автоматично оправя и DST нюанса от старата версия (лятно/зимно часово
+    време в САЩ вече не разминава прозореца).
 
-    ПОПРАВКА (02.12, по реален инцидент - виж market_calendar.py за пълния
-    контекст): преди тук НЕ се проверяваше изобщо дали днес е официален
-    празник или ден с ранно затваряне - само ден от седмицата + час. На
-    Thanksgiving (пазарът затворен ЦЯЛ ден) ботът продължаваше да сканира
-    нормално без никакво реално движение зад данните; на следващия ден
-    (ранно затваряне в 13:00 ET) ботът продължаваше да очаква данни чак до
-    16:00 ET. Сега проверяваме market_calendar.py преди всичко останало.
+    (02.12, по реален инцидент на Thanksgiving/Black Friday - виж
+    market_calendar.py за пълния контекст) Добавени две проверки спрямо
+    market_calendar: пълните празници (пазарът е затворен цял ден - връщаме
+    направо False) и известните "ранни затваряния" (regular_close вече идва
+    от market_calendar.get_regular_close_minutes(), не е твърдо закован
+    16*60).
 
     ВНИМАНИЕ: Alpaca безплатният IEX feed покрива само ~2.5% от обема на
     пазара (по документацията им) - през pre-market вероятно ще вижда МНОГО
@@ -251,6 +259,15 @@ def _is_market_hours() -> bool:
 # да стигат 125+ бара, когато тикерът действително ги има.
 _MIN_DAILY_BARS_FOR_SIGNALS = 90
 
+# (15.10, по оплакване "повтарящото се съобщение" - dilution-block логът по-долу
+# се пишеше на ВСЕКИ цикъл (на 2 мин бързия, на 10 мин пълния) докато тикерът
+# стои в watchlist-а блокиран - задръстваше Render Logs без нова информация.
+# Throttle в паметта (не персистира през Upstash нарочно - нов рестарт просто
+# логва пак веднъж, което си е ОК) - веднъж на тикер на час е достатъчно за
+# видимост, без да е шумно.
+_dilution_block_logged_at: dict = {}
+_DILUTION_BLOCK_LOG_INTERVAL_SECONDS = 3600
+
 
 def _price_is_sane(symbol: str, daily_price) -> bool:
     """Sanity-check (13.10, виж config.PRICE_SANITY_CHECK_* и data_sources.
@@ -263,28 +280,17 @@ def _price_is_sane(symbol: str, daily_price) -> bool:
     цена, която реално се разминава с дневната над прага - точно сценарият
     на CLWT инцидента.
 
-    ПОПРАВКА (02.12, по реален инцидент - EZGO алърт показа ~$1, докато
-    реалната цена вече беше $4.19 след gap нагоре +237.9%): ако тикерът е
-    В МОМЕНТА спрян (halt), И двата източника на цена тук (дневния бар от
-    get_bars_yfinance И 1-мин проверката от get_last_regular_session_price)
-    могат да показват ЕДНАКВО остарялата цена ОТПРЕДИ спирането - т.е.
-    "разминаването" между тях излиза 0%, проверката минава, но и двете
-    цени са грешни/остарели. Затова тук първо проверяваме директно дали
-    тикерът е в текущия NYSE halt списък (виж halts.py) - ако е, ВИНАГИ
-    пропускаме алърта този цикъл, независимо от deviation_pct, докато не се
-    възобнови и данните реално се обновят."""
-    try:
-        current_halts = get_current_halts()
-        if current_halts and symbol.upper() in current_halts:
-            log.warning(
-                "%s: тикерът е В МОМЕНТА спрян (halt) - цената от всеки източник може да е остаряла "
-                "отпреди спирането, пропускам алърта този цикъл, докато не се възобнови.",
-                symbol,
-            )
-            return False
-    except Exception as e:  # noqa: BLE001
-        log.warning("%s: проверката за текущ halt се провали (%s) - продължавам с обичайната sanity-check.", symbol, e)
-
+    (02.12) Добавена и проверка за текущо спрени (halted) тикери преди
+    sanity-check-а по цена: по време на halt последната "регулярна" цена
+    може изкуствено да се разминава силно с дневната само защото търговията
+    е спряна, не защото цената реално е "луда" - would иначе грешно
+    бламира валиден алърт. get_current_halts() връща None при грешка в
+    заявката (НЕ {}) - тогава просто продължаваме към обичайната проверка
+    по-долу, вместо да приемаме "халт" без данни."""
+    halts = get_current_halts()
+    if halts and symbol.upper() in halts:
+        log.info("%s: тикерът е ТЕКУЩО спрян (halt) - пропускам price sanity-check този цикъл.", symbol)
+        return True
     if not config.PRICE_SANITY_CHECK_ENABLED or not daily_price:
         return True
     check_price = get_last_regular_session_price(symbol)
@@ -335,12 +341,17 @@ def _score_symbols(symbols) -> list:
             # проверява SEC EDGAR, за да се разбере причината. Сега изрично
             # лог ред, за да личи веднага следващия път.
             if result.score >= config.HIGH_POTENTIAL_THRESHOLD and result.has_dilution_risk:
-                log.info(
-                    "%s: score %.0f достига прага за 'ВИСОК ПОТЕНЦИАЛ', НО е блокиран от скорошен "
-                    "dilution filing (S-1/S-3/424B) - няма да алъртне, докато филингът не отпадне "
-                    "от SEC EDGAR търсенето (виж get_sec_dilution_flags).",
-                    symbol, result.score,
-                )
+                now_ts = time.time()
+                last_logged = _dilution_block_logged_at.get(symbol)
+                if last_logged is None or (now_ts - last_logged) >= _DILUTION_BLOCK_LOG_INTERVAL_SECONDS:
+                    log.info(
+                        "%s: score %.0f достига прага за 'ВИСОК ПОТЕНЦИАЛ', НО е блокиран от скорошен "
+                        "dilution filing (S-1/S-3/424B) - няма да алъртне, докато филингът не отпадне "
+                        "от SEC EDGAR търсенето (виж get_sec_dilution_flags). [следващ лог за %s най-рано "
+                        "след %d мин, за да не задръства логовете]",
+                        symbol, result.score, symbol, _DILUTION_BLOCK_LOG_INTERVAL_SECONDS // 60,
+                    )
+                    _dilution_block_logged_at[symbol] = now_ts
             # (13.10) Sanity-check САМО за кандидати, които иначе биха минали
             # прага за "ВИСОК ПОТЕНЦИАЛ" - пести извиквания, не бавим целия
             # скан заради тикери, които няма да алъртнат нищо. Виж
@@ -373,6 +384,24 @@ def _maybe_alert_high_potential(symbol: str, meta: dict, result):
 
         if not meta.get("alerted_high_potential"):
             if confirmed and not already_rolling_over:
+                # (05.11, по реално оплакване "по 2 имейла от една и съща
+                # стратегия по едно и също време за един и същи тикер" - виж
+                # watchlist.py::try_claim_alert_slot за пълния технически
+                # контекст, вкл. защо "прочети -> провери флага -> прати ->
+                # запиши" не е атомно между 2 инстанции/процеси). Атомна
+                # Upstash заявка ПРЕДИ самото изпращане - ако друг процес/
+                # цикъл вече е заявил (и пратил) алърт за този тикер в
+                # последните ALERT_DEDUP_LOCK_SECONDS секунди, пропускаме
+                # ТУК, преди да стигнем до send_alert(), вместо да разчитаме
+                # само на локалния meta флаг (който не е споделен атомно).
+                if not try_claim_alert_slot(symbol, config.ALERT_DEDUP_LOCK_SECONDS):
+                    log.info(
+                        "%s: друг процес/цикъл вече е заявил 'ВИСОК ПОТЕНЦИАЛ' алърт за този тикер "
+                        "през последните %d сек (Upstash dedup claim заето) - пропускам ТУК, за да не "
+                        "дублирам email (виж watchlist.py::try_claim_alert_slot).",
+                        symbol, config.ALERT_DEDUP_LOCK_SECONDS,
+                    )
+                    meta["alerted_high_potential"] = True
                 # ВАЖНО (18.09, по изричен избор на потребителя): send_alert()
                 # връща False САМО ако anti-spam темпото (MIN_EMAIL_INTERVAL_
                 # SECONDS/MAX_EMAILS_PER_DAY) е блокирало email-а точно сега -
@@ -383,9 +412,14 @@ def _maybe_alert_high_potential(symbol: str, meta: dict, result):
                 # реално "обработен" резултат - при пропуск заради темпото,
                 # следващият бърз/пълен цикъл (2/10 мин по-късно) пробва пак с
                 # ПРЕСНИ данни (нов score/цена от новото сканиране).
-                if send_alert(f"ВИСОК ПОТЕНЦИАЛ (~{round(config.TARGET_PROFIT_PCT*100)}%)", result):
+                elif send_alert(f"ВИСОК ПОТЕНЦИАЛ (~{round(config.TARGET_PROFIT_PCT*100)}%)", result):
                     meta["alerted_high_potential"] = True
                 else:
+                    # (05.11) Email-ът РЕАЛНО не е пратен (anti-spam темпо) -
+                    # освобождаваме claim-а веднага, иначе try_claim_alert_slot
+                    # по-горе би блокирал следващия легитимен опит до 30 мин
+                    # (ALERT_DEDUP_LOCK_SECONDS), въпреки че нищо не е излетяло.
+                    release_alert_slot(symbol)
                     log.info(
                         "%s: score е потвърден, НО anti-spam темпото не позволява email точно сега - "
                         "ще пробвам пак на следващия цикъл.",

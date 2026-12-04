@@ -291,6 +291,46 @@ def get_google_news_rss(symbol: str, limit: int = 5) -> list:
         return []
 
 
+def get_yahoo_finance_news_rss(symbol: str, limit: int = 5) -> list:
+    """Безплатен fallback (04.12, заменя alpaca.get_news по-горе на ПЪРВО
+    място във веригата в main.py::_has_news_catalyst) - реален инцидент в
+    живите Render логове: "Alpaca news fail... 401 Unauthorized" за ВСЕКИ
+    тикер. Причината, потвърдена от самия потребител през неговия Alpaca
+    dashboard (Plans & Features -> Market Data -> Subscription Status:
+    Basic): Alpaca News API (Benzinga feed) вече изисква платния план
+    "Algo Trader Plus" - безплатният Basic план вече НЕ покрива news
+    endpoint-а (бар данните през AlpacaClient.get_bars() са отделен,
+    безплатен endpoint и продължават да работят нормално със същия ключ).
+
+    Yahoo Finance RSS-а е ПО ТИКЕР (за разлика от get_google_news_rss по-горе,
+    който е текстово търсене) - по-точен за малки/нискoликвидни тикери, без
+    риска от ирелевантни съвпадения при тикери, които са и обикновени думи.
+    Безплатен, БЕЗ API ключ, без официален договор за стабилност (Yahoo
+    може да го промени/спре по всяко време, без предупреждение) - затова е
+    първи в редицата, но не единствен fallback. Проверен ръчно жив на 04.12
+    от потребителя директно в Chrome (реални, свежи новини за AAPL) - виж
+    README.md ако искаш да го изключиш (просто не го викай в main.py)."""
+    url = "https://feeds.finance.yahoo.com/rss/2.0/headline"
+    params = {"s": symbol, "region": "US", "lang": "en-US"}
+    try:
+        r = requests.get(url, params=params, timeout=10, headers={"User-Agent": "Mozilla/5.0"})
+        r.raise_for_status()
+        root = ET.fromstring(r.content)
+        items = root.findall(".//item")[:limit]
+        return [
+            {
+                "title": (item.findtext("title") or "").strip(),
+                "link": (item.findtext("link") or "").strip(),
+                "published": (item.findtext("pubDate") or "").strip(),
+            }
+            for item in items
+            if item.findtext("title")
+        ]
+    except Exception as e:
+        log.warning(f"Yahoo Finance RSS fail за {symbol}: {e}")
+        return []
+
+
 def get_sec_dilution_flags(symbol: str) -> dict:
     """
     Проверка в SEC EDGAR full-text search за СКОРОШНИ S-1/S-3/424B filings
